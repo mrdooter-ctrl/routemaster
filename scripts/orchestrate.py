@@ -71,7 +71,9 @@ def cmd_use(agent: str, cfg: dict, state: dict) -> None:
     if agent not in cfg["agents"]:
         raise SystemExit(f"Unknown agent '{agent}'. Available: {', '.join(cfg['agents'])}")
     state["active"] = agent
-    state.setdefault("cooldowns", {}).pop(agent, None)
+    cooldowns = state.setdefault("cooldowns", {})
+    cooldowns.pop(agent, None)
+    cooldowns.pop(cfg.get("default_primary", ""), None)
     save_state(state)
     print(f"Active orchestrator set to: {agent}")
 
@@ -106,7 +108,8 @@ def cmd_launch(agent_override: str | None, cfg: dict, state: dict) -> None:
     if (
         not agent_override
         and state.get("active") != primary
-        and float(cooldowns.get(primary, 0)) <= now
+        and primary in cooldowns
+        and float(cooldowns[primary]) <= now
     ):
         state["active"] = primary
         cooldowns.pop(primary, None)
