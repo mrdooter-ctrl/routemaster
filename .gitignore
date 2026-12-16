@@ -8,3 +8,4 @@ local.settings.json
 .env
 .env.*
 *.log
+.routemaster/

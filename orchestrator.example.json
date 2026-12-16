@@ -1,0 +1,10 @@
+{
+  "default_primary": "antigravity",
+  "rotation_order": ["antigravity", "claude", "codex", "local"],
+  "agents": {
+    "antigravity": { "command": "agy", "cooldown_minutes": 180 },
+    "claude": { "command": "claude", "cooldown_minutes": 300 },
+    "codex": { "command": "codex", "cooldown_minutes": 180 },
+    "local": { "command": "ollama run qwen2.5:14b", "cooldown_minutes": 0 }
+  }
+}
