@@ -103,3 +103,49 @@ def test_simulate_outage_can_trip_and_reset_a_tier(
     assert reset_response.status_code == 200
     assert reset_payload["status"] == "reset"
     assert reset_payload["circuits"]["fast_cloud"]["open"] is False
+
+def test_options_preflight_all_endpoints() -> None:
+    import azure.functions as func
+    import backend.function_app as fa
+
+    endpoints = [
+        (fa.route_task, "/api/route"),
+        (fa.telemetry, "/api/telemetry"),
+        (fa.simulate_outage, "/api/simulate-outage"),
+    ]
+    for handler, url in endpoints:
+        req = func.HttpRequest(method="OPTIONS", url=url, body=b"")
+        resp = handler(req)
+        assert resp.status_code == 204
+        assert resp.headers.get("Access-Control-Allow-Origin") == "*"
+        assert "OPTIONS" in resp.headers.get("Access-Control-Allow-Methods", "")
+        assert "Content-Type" in resp.headers.get("Access-Control-Allow-Headers", "")
+
+
+def test_cors_header_on_standard_responses(monkeypatch) -> None:
+    import json
+    import azure.functions as func
+    import backend.function_app as fa
+
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://routemaster.replit.app")
+
+    route_req = func.HttpRequest(
+        method="POST",
+        url="/api/route",
+        body=json.dumps({"prompt": "cors check", "complexity": "low"}).encode("utf-8"),
+    )
+    telem_req = func.HttpRequest(method="GET", url="/api/telemetry", body=b"")
+    outage_req = func.HttpRequest(
+        method="POST",
+        url="/api/simulate-outage",
+        body=json.dumps({"action": "reset", "tier": "all"}).encode("utf-8"),
+    )
+
+    for handler, req in [
+        (fa.route_task, route_req),
+        (fa.telemetry, telem_req),
+        (fa.simulate_outage, outage_req),
+    ]:
+        resp = handler(req)
+        assert resp.status_code == 200
+        assert resp.headers.get("Access-Control-Allow-Origin") == "https://routemaster.replit.app"
