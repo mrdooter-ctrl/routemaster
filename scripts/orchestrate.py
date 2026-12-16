@@ -8,7 +8,9 @@ import json
 import shlex
 import shutil
 import subprocess
+import re
 import time
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,13 +80,25 @@ def cmd_use(agent: str, cfg: dict, state: dict) -> None:
     print(f"Active orchestrator set to: {agent}")
 
 
-def cmd_rotate(reason: str, cfg: dict, state: dict) -> None:
+def _parse_until(until_str: str) -> float:
+    match = re.search(r"(\d{1,2}/\d{1,2}/\d{4},\s*\d{1,2}:\d{2}:\d{2}\s*[AP]M)", until_str)
+    raw = match.group(1) if match else until_str.strip()
+    normalized = re.sub(r"\s+", " ", raw)
+    return datetime.strptime(normalized, "%m/%d/%Y, %I:%M:%S %p").timestamp()
+
+
+def cmd_rotate(reason: str, cfg: dict, state: dict, until: str | None = None) -> None:
     now = time.time()
     order = cfg["rotation_order"]
     current = state.get("active", order[0])
-    cooldown_mins = cfg["agents"].get(current, {}).get("cooldown_minutes", 0)
-    if cooldown_mins > 0:
-        state.setdefault("cooldowns", {})[current] = now + (cooldown_mins * 60)
+    if until:
+        target_ts = _parse_until(until)
+        if target_ts > now:
+            state.setdefault("cooldowns", {})[current] = target_ts
+    else:
+        cooldown_mins = cfg["agents"].get(current, {}).get("cooldown_minutes", 0)
+        if cooldown_mins > 0:
+            state.setdefault("cooldowns", {})[current] = now + (cooldown_mins * 60)
 
     next_agent = "local"
     start_idx = (order.index(current) + 1) if current in order else 0
@@ -139,6 +153,7 @@ def main() -> None:
 
     p_rot = sub.add_parser("rotate", help="Put current agent in cooldown, write HANDOFF.md, and switch")
     p_rot.add_argument("--reason", default="quota_threshold_reached")
+    p_rot.add_argument("--until", default=None, help="Reset timestamp or pasted quota message")
 
     p_run = sub.add_parser("launch", help="Launch the active or specified orchestrator")
     p_run.add_argument("--agent", default=None)
@@ -152,7 +167,7 @@ def main() -> None:
     elif args.subcmd == "use":
         cmd_use(args.agent, cfg, state)
     elif args.subcmd == "rotate":
-        cmd_rotate(args.reason, cfg, state)
+        cmd_rotate(args.reason, cfg, state, until=args.until)
     elif args.subcmd == "launch":
         cmd_launch(args.agent, cfg, state)
 
