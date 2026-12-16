@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
+import time
 import uuid
 from dataclasses import asdict
 from typing import Any
@@ -12,7 +15,13 @@ from core.router import AdapterResponse, ProviderError, RouterConfig, RouteMaste
 from core.schemas import RouteDecision, TaskSpec, TierName
 from core.token_meter import TokenMeter
 
+try:
+    from azure.data.tables import TableServiceClient
+except ImportError:  # pragma: no cover
+    TableServiceClient = None  # type: ignore[assignment]
+
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
+logger = logging.getLogger("routemaster")
 
 
 def _cors_headers() -> dict[str, str]:
@@ -27,6 +36,108 @@ def _cors_headers() -> dict[str, str]:
 
 def _preflight_response() -> func.HttpResponse:
     return func.HttpResponse(status_code=204, headers=_cors_headers())
+
+
+class DecisionLedger:
+    """Persists RouteDecision records to Azure Table Storage with automatic in-memory fallback."""
+
+    def __init__(self, table_name: str | None = None, max_memory: int = 50) -> None:
+        self.table_name = table_name or os.getenv("ROUTEMASTER_TABLE_NAME", "RouteMasterDecisions")
+        self.max_memory = max_memory
+        self._table_client: Any = None
+        self.backend_name: str = "in_memory"
+        self._init_table_client()
+
+    def _init_table_client(self) -> None:
+        conn_str = (
+            os.getenv("ROUTEMASTER_STORAGE_CONNECTION_STRING")
+            or os.getenv("AZURE_STORAGE_CONNECTION_STRING")
+            or ""
+        ).strip()
+        if not conn_str or TableServiceClient is None:
+            return
+        try:
+            service = TableServiceClient.from_connection_string(conn_str=conn_str)
+            service.create_table_if_not_exists(table_name=self.table_name)
+            self._table_client = service.get_table_client(table_name=self.table_name)
+            self.backend_name = "azure_table"
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Azure Table Storage unavailable (%s); falling back to in-memory ledger.", exc)
+            self._table_client = None
+            self.backend_name = "in_memory"
+
+    @staticmethod
+    def _safe_row_key(task_id: str) -> str:
+        cleaned = re.sub(r"[/\\#?]", "_", task_id)[:64]
+        return f"{int(time.time() * 1_000_000):020d}-{cleaned}"
+
+    def append(self, record: dict[str, Any]) -> None:
+        RECENT_DECISIONS.append(record)
+        if len(RECENT_DECISIONS) > self.max_memory:
+            del RECENT_DECISIONS[: -self.max_memory]
+
+        if self._table_client is None:
+            return
+
+        entity = {
+            "PartitionKey": "decisions",
+            "RowKey": self._safe_row_key(str(record.get("task_id", "task"))),
+            "task_id": str(record.get("task_id", "")),
+            "selected_tier": str(record.get("selected_tier", "")),
+            "provider": str(record.get("provider", "")),
+            "model": str(record.get("model", "")),
+            "fallback_hops": int(record.get("fallback_hops", 0)),
+            "latency_ms": int(record.get("latency_ms", 0)),
+            "tokens_in": int(record.get("tokens_in", 0)),
+            "tokens_out": int(record.get("tokens_out", 0)),
+            "estimated_cost_usd": float(record.get("estimated_cost_usd", 0.0)),
+            "baseline_frontier_cost_usd": float(record.get("baseline_frontier_cost_usd", 0.0)),
+            "status": str(record.get("status", "")),
+            "output": str(record.get("output", ""))[:1000],
+            "metadata_json": json.dumps(record.get("metadata", {})),
+        }
+        try:
+            self._table_client.upsert_entity(entity=entity)
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Failed to persist decision to Azure Table Storage: %s", exc)
+
+    def recent(self, limit: int = 15) -> list[dict[str, Any]]:
+        if self._table_client is None:
+            return RECENT_DECISIONS[-limit:]
+
+        try:
+            entities = list(
+                self._table_client.query_entities(query_filter="PartitionKey eq 'decisions'")
+            )
+            entities.sort(key=lambda e: str(e.get("RowKey", "")))
+            tail = entities[-limit:]
+            results: list[dict[str, Any]] = []
+            for e in tail:
+                try:
+                    metadata = json.loads(str(e.get("metadata_json") or "{}"))
+                except ValueError:
+                    metadata = {}
+                results.append(
+                    {
+                        "task_id": e.get("task_id", ""),
+                        "selected_tier": e.get("selected_tier", ""),
+                        "provider": e.get("provider", ""),
+                        "model": e.get("model", ""),
+                        "fallback_hops": int(e.get("fallback_hops", 0)),
+                        "latency_ms": int(e.get("latency_ms", 0)),
+                        "tokens_in": int(e.get("tokens_in", 0)),
+                        "tokens_out": int(e.get("tokens_out", 0)),
+                        "estimated_cost_usd": float(e.get("estimated_cost_usd", 0.0)),
+                        "baseline_frontier_cost_usd": float(e.get("baseline_frontier_cost_usd", 0.0)),
+                        "status": e.get("status", ""),
+                        "output": e.get("output", ""),
+                        "metadata": metadata,
+                    }
+                )
+            return results
+        except Exception as exc:  # pragma: no cover
+            logger.warning("Failed to read Azure Table Storage (%s); serving in-memory cache.", exc)
+            return RECENT_DECISIONS[-limit:]
 
 
 class DemoSandboxAdapter:
@@ -77,6 +188,7 @@ def _build_router() -> RouteMaster:
 
 ROUTER = _build_router()
 RECENT_DECISIONS: list[dict[str, Any]] = []
+LEDGER = DecisionLedger()
 
 
 def _json_response(payload: dict[str, Any], status_code: int = 200) -> func.HttpResponse:
@@ -119,9 +231,7 @@ def route_task(req: func.HttpRequest) -> func.HttpResponse:
     )
     decision: RouteDecision = ROUTER.route(spec)
     record = asdict(decision)
-    RECENT_DECISIONS.append(record)
-    if len(RECENT_DECISIONS) > 50:
-        del RECENT_DECISIONS[:-50]
+    LEDGER.append(record)
 
     return _json_response({"decision": record, "finops": ROUTER.meter.summary()})
 
@@ -133,9 +243,10 @@ def telemetry(req: func.HttpRequest) -> func.HttpResponse:
 
     return _json_response(
         {
+            "storage_backend": LEDGER.backend_name,
             "finops": ROUTER.meter.summary(),
             "circuits": ROUTER.circuit_status(),
-            "recent_decisions": RECENT_DECISIONS[-15:],
+            "recent_decisions": LEDGER.recent(15),
         }
     )
 
