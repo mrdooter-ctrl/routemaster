@@ -15,6 +15,20 @@ from core.token_meter import TokenMeter
 app = func.FunctionApp(http_auth_level=func.AuthLevel.ANONYMOUS)
 
 
+def _cors_headers() -> dict[str, str]:
+    origin = os.getenv("CORS_ALLOWED_ORIGINS", "*")
+    return {
+        "Access-Control-Allow-Origin": origin,
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Requested-With",
+        "Access-Control-Max-Age": "86400",
+    }
+
+
+def _preflight_response() -> func.HttpResponse:
+    return func.HttpResponse(status_code=204, headers=_cors_headers())
+
+
 class DemoSandboxAdapter:
     """Safe, deterministic/simulated adapter for public demos without exposing private quotas."""
 
@@ -70,11 +84,15 @@ def _json_response(payload: dict[str, Any], status_code: int = 200) -> func.Http
         body=json.dumps(payload, indent=2),
         status_code=status_code,
         mimetype="application/json",
+        headers=_cors_headers(),
     )
 
 
-@app.route(route="route", methods=["POST"])
+@app.route(route="route", methods=["POST", "OPTIONS"])
 def route_task(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return _preflight_response()
+
     try:
         body = req.get_json()
     except ValueError:
@@ -108,8 +126,11 @@ def route_task(req: func.HttpRequest) -> func.HttpResponse:
     return _json_response({"decision": record, "finops": ROUTER.meter.summary()})
 
 
-@app.route(route="telemetry", methods=["GET"])
+@app.route(route="telemetry", methods=["GET", "OPTIONS"])
 def telemetry(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return _preflight_response()
+
     return _json_response(
         {
             "finops": ROUTER.meter.summary(),
@@ -119,8 +140,11 @@ def telemetry(req: func.HttpRequest) -> func.HttpResponse:
     )
 
 
-@app.route(route="simulate-outage", methods=["POST"])
+@app.route(route="simulate-outage", methods=["POST", "OPTIONS"])
 def simulate_outage(req: func.HttpRequest) -> func.HttpResponse:
+    if req.method == "OPTIONS":
+        return _preflight_response()
+
     try:
         body = req.get_json()
     except ValueError:
